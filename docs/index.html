@@ -147,6 +147,11 @@
       <div id="picker" class="picker hidden"></div>
       <div id="mediaList" class="media"></div>
 
+      <label>Thumbnail (tall image, 1080 x 1920)</label>
+      <button class="btn ghost" id="thumbBtn">Add thumbnail</button>
+      <input type="file" id="thumbInput" accept="image/*" class="hidden">
+      <div id="thumbBox" class="media"></div>
+
       <label for="ptitle">Title (shown on YouTube) <span id="titleCount" class="muted"></span></label>
       <input type="text" id="ptitle" maxlength="100" placeholder="e.g. Never Look at the Tall Man #minecraft #shorts">
 
@@ -265,6 +270,7 @@ const $ = id => document.getElementById(id);
 let PAT = localStorage.getItem('yt_pat') || '';
 let posts = [];
 let draftMedia = [];   // {type, name, key, size, duration}
+let draftThumb = null; // file name in data/thumbs
 let editingId = null;
 let CONN = null;   // {ok, name, error} from the last connection check
 
@@ -360,7 +366,7 @@ function fileToB64(blob) {
 // small cover picture, and are read back with the signed-in token.
 const PIECE = 24 * 1024 * 1024, MAX_MB = 500;
 const branchOf = key => 'video/' + key;
-const coverCache = {};
+const coverCache = {}, thumbCache = {};
 function readVideo(file) {   // cover picture, length and shape. Never blocks the upload.
   return new Promise(resolve => {
     const v = document.createElement('video'), url = URL.createObjectURL(file); let done = false;
@@ -430,9 +436,35 @@ async function openPicker() {
     box.appendChild(d);
   }
 }
-function mediaEl(m) {
+function thumbUrl(name) {
+  return thumbCache[name] = thumbCache[name] || gh(`/repos/${SCHED_REPO}/contents/data/thumbs/${encodeURIComponent(name)}?ref=main`)
+    .then(f => 'data:image/jpeg;base64,' + f.content.replace(/\n/g, '')).catch(() => null);
+}
+async function addThumb(file) {   // saved as a JPEG small enough to load quickly
+  if (!file) return;
+  $('thumbBtn').disabled = true; toast('Adding thumbnail...', 60000);
+  try {
+    const img = await createImageBitmap(file), k = Math.min(1, 1920 / Math.max(img.width, img.height));
+    const c = document.createElement('canvas'); c.width = Math.round(img.width * k); c.height = Math.round(img.height * k);
+    const ctx = c.getContext('2d'); ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, c.width, c.height); ctx.drawImage(img, 0, 0, c.width, c.height);
+    let q = 0.92, data; do { data = c.toDataURL('image/jpeg', q); q -= 0.1; } while (data.length > 1200000 && q > 0.4);
+    const name = `${stamp()}-${newRev()}.jpg`;
+    await putFile(SCHED_REPO, 'data/thumbs/' + name, data.split(',')[1], `Add thumbnail ${name}`);
+    thumbCache[name] = Promise.resolve(data); draftThumb = name; renderThumb();
+    toast(img.width > img.height ? 'Added, but it is wide. Shorts use tall thumbnails.' : 'Thumbnail added', img.width > img.height ? 7000 : 3500);
+  } catch (e) { toast('Could not add the thumbnail: ' + e.message, 8000); }
+  $('thumbBtn').disabled = false;
+}
+function renderThumb() {
+  const box = $('thumbBox'); box.innerHTML = ''; $('thumbBtn').textContent = draftThumb ? 'Change thumbnail' : 'Add thumbnail';
+  if (!draftThumb) return;
+  const t = document.createElement('div'); t.className = 'thumb'; t.appendChild(mediaEl(null, draftThumb));
+  const x = document.createElement('button'); x.className = 'x'; x.textContent = '×'; x.onclick = () => { draftThumb = null; renderThumb(); };
+  t.appendChild(x); box.appendChild(t);
+}
+function mediaEl(m, thumb) {
   const i = document.createElement('img'); i.alt = ''; i.style.visibility = 'hidden';
-  coverUrl(m.key).then(u => { if (u) { i.src = u; i.style.visibility = ''; } }); return i;
+  (thumb ? thumbUrl(thumb) : coverUrl(m.key)).then(u => { if (u) { i.src = u; i.style.visibility = ''; } }); return i;
 }
 function renderMedia() {
   const box = $('mediaList'); box.innerHTML = '';
@@ -453,7 +485,7 @@ function updateCount() {
   $('titleCount').textContent = `${t}/100`;
 }
 function resetForm() {
-  editingId = null; draftMedia = []; renderMedia(); $('caption').value = ''; $('ptitle').value = ''; updateCount();
+  editingId = null; draftMedia = []; renderMedia(); draftThumb = null; renderThumb(); $('caption').value = ''; $('ptitle').value = ''; updateCount();
   $('tags').value = ''; $('kids').value = 'no'; $('vis').value = 'public'; $('synth').checked = false;
   const t = melbParts(Date.now() + 86400000); $('date').value = t.date; $('time').value = '18:00';
   $('formTitle').textContent = 'New post'; $('cancelEdit').classList.add('hidden'); $('formErr').textContent = '';
@@ -475,11 +507,12 @@ async function submit(kind) {   // 'schedule', 'now' or 'draft'
   const when = now ? new Date().toISOString().replace(/\.\d+Z$/, 'Z') : melbToIso($('date').value, $('time').value);
   if (kind === 'schedule' && new Date(when) < new Date()) { $('formErr').textContent = 'That time has already passed. Use Post now instead.'; return; }
   if (now && !(CONN && CONN.ok)) { $('formErr').textContent = 'YouTube is not connected yet. Add your Zernio key in Settings first.'; return; }
+  if (kind !== 'draft' && !draftThumb && !confirm('This video has no thumbnail. Carry on without one?')) return;
   if (now && !confirm('Post this to YouTube right now?')) return;
   const post = { id: editingId || `p${Date.now().toString(36)}`, scheduled_at: when, platforms: ['youtube'],
     title: $('ptitle').value.trim(), caption: $('caption').value, tags: splitTags(),
     made_for_kids: $('kids').value === 'yes', synthetic_media: $('synth').checked, visibility: $('vis').value,
-    media: draftMedia, status: kind === 'draft' ? 'draft' : 'scheduled', rev: newRev(), created_at: new Date().toISOString(), results: {} };
+    media: draftMedia, thumbnail: draftThumb, status: kind === 'draft' ? 'draft' : 'scheduled', rev: newRev(), created_at: new Date().toISOString(), results: {} };
   BUTTONS.forEach(b => $(b).disabled = true);
   try {
     await updatePosts(list => {
@@ -498,7 +531,7 @@ async function submit(kind) {   // 'schedule', 'now' or 'draft'
   BUTTONS.forEach(b => $(b).disabled = false);
 }
 function edit(p) {
-  editingId = p.id; draftMedia = p.media.map(m => ({ ...m })); renderMedia();
+  editingId = p.id; draftMedia = p.media.map(m => ({ ...m })); renderMedia(); draftThumb = p.thumbnail || null; renderThumb();
   $('caption').value = p.caption; $('ptitle').value = p.title || ''; updateCount();
   $('tags').value = (p.tags || []).join(', '); $('kids').value = p.made_for_kids ? 'yes' : 'no'; $('vis').value = p.visibility || 'public'; $('synth').checked = !!p.synthetic_media;
   const t = melbParts(new Date(p.scheduled_at).getTime()); $('date').value = t.date; $('time').value = t.time;
@@ -544,7 +577,7 @@ function postActions(p, after = () => {}) {
 }
 function postRow(p) {
   const row = document.createElement('div'); row.className = 'post';
-  const th = document.createElement('div'); th.className = 'thumb'; if (p.media[0]) th.appendChild(mediaEl(p.media[0]));
+  const th = document.createElement('div'); th.className = 'thumb'; if (p.media[0]) th.appendChild(mediaEl(p.media[0], p.thumbnail));
   const body = document.createElement('div'); body.className = 'body';
   const r = (p.results || {}).youtube || {};
   body.innerHTML = `<div><b>${fmt(p.scheduled_at)}</b> ${pill(p.status, p.status === 'done' ? 'ok' : 'bad')}</div><div class="cap"><b>${esc(p.title)}</b></div>` +
@@ -654,7 +687,7 @@ function openPost(id) {
   sheet.innerHTML = html;
   const m = p.media[0], mb = document.createElement('div'); mb.className = 'media-big';
   if (m) {
-    mb.appendChild(mediaEl(m)); sheet.appendChild(mb);
+    mb.appendChild(mediaEl(m, p.thumbnail)); sheet.appendChild(mb);
     const play = document.createElement('button'); play.className = 'btn small ghost';
     const label = `Watch video${m.size ? ` (${Math.round(m.size / 1e6)} MB)` : ''}`; play.textContent = label;
     play.onclick = async () => { play.disabled = true;
@@ -665,7 +698,7 @@ function openPost(id) {
   }
   const cap = document.createElement('div'); cap.className = 'cap-full'; cap.textContent = p.caption || '(no description)'; sheet.appendChild(cap);
   const meta = document.createElement('div'); meta.className = 'muted';
-  meta.textContent = `${p.made_for_kids ? 'Made for kids' : 'Not made for kids'} · ${{ public: 'Public', unlisted: 'Unlisted', private: 'Private' }[p.visibility] || 'Public'}${p.synthetic_media ? ' · Marked as AI or altered footage' : ''}${(p.tags || []).length ? ` · Tags: ${p.tags.join(', ')}` : ''}`;
+  meta.textContent = `${p.made_for_kids ? 'Made for kids' : 'Not made for kids'} · ${{ public: 'Public', unlisted: 'Unlisted', private: 'Private' }[p.visibility] || 'Public'}${p.synthetic_media ? ' · Marked as AI or altered footage' : ''}${p.thumbnail ? '' : ' · No thumbnail'}${(p.tags || []).length ? ` · Tags: ${p.tags.join(', ')}` : ''}`;
   sheet.appendChild(meta);
   sheet.appendChild(postActions(p, closeModal));
   $('mClose').onclick = closeModal;
@@ -812,6 +845,8 @@ $('patSave').onclick = () => { PAT = $('patInput').value.trim(); if (!PAT) retur
 $('uploadBtn').onclick = () => $('fileInput').click();
 $('fileInput').onchange = e => { uploadFiles([...e.target.files]); e.target.value = ''; };
 $('pickBtn').onclick = openPicker;
+$('thumbBtn').onclick = () => $('thumbInput').click();
+$('thumbInput').onchange = e => { addThumb(e.target.files[0]); e.target.value = ''; };
 $('caption').oninput = $('ptitle').oninput = updateCount;
 $('scheduleBtn').onclick = () => submit('schedule');
 $('nowBtn').onclick = () => submit('now');
